@@ -25,3 +25,7 @@ python3 phase.py "$LOG_ROOT" "$RUN"
 python3 memsum.py "$LOG_ROOT/$RUN-mem"
 python3 detail.py "$LOG_ROOT/$RUN-mem"
 ```
+
+## Smoke test on the port
+
+[run_mini_smoke.sh](run_mini_smoke.sh) exposes the four-layer smoke test's recipe options in a standalone launcher. Start from the Ray head with one 8-H100 node and set `MODEL_PATH`, `TRAIN_FILES` and `VAL_FILES` to the four-layer checkpoint and prepared parquet files. Run the launcher by absolute path with `ARM=a`, `b` or `c` from the corresponding checkout. The three revisions are `cc3b8579` (baseline), `d851fe7f` (loaded optimizer values) and `d73112cc` (both fixes). These runs use the repository's locked Megatron-Core 0.19.2, Bridge 0.6.2 and TE 2.20.2.
