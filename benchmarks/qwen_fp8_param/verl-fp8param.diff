@@ -1,0 +1,249 @@
+diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
+index 11e2a4b9..6c3fa9e3 100644
+--- a/verl/utils/megatron_utils.py
++++ b/verl/utils/megatron_utils.py
+@@ -462,6 +462,35 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
+     return cleared
+ 
+ 
++def _clear_te_fp8_param_columnwise(model_chunk):
++    """Drop the column-wise copy of Transformer-Engine FP8 parameters on a model chunk.
++
++    With ``fp8_param`` the GEMM weights are ``Float8BlockwiseQTensor`` parameters. Megatron's DDP buffer owns only
++    their row-wise bytes, which :func:`offload_megatron_model_to_cpu` frees together with the buffer. The
++    column-wise copy read by the backward pass (``_columnwise_data`` / ``_columnwise_scale_inv``) is a separate
++    tensor on the parameter and stays on the GPU. For 2D block scaling Transformer-Engine rebuilds it from the
++    row-wise data on the next backward pass (``update_usage(columnwise_usage=True)``), so dropping it is safe.
++
++    Returns the number of parameters whose column-wise copy was dropped.
++    """
++    try:
++        from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
++        from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache
++    except ImportError:
++        return 0
++
++    cleared = 0
++    for param in model_chunk.parameters():
++        if (
++            isinstance(param, Float8BlockwiseQTensor)
++            and getattr(param, "_is_2D_scaled", False)
++            and getattr(param, "_columnwise_data", None) is not None
++        ):
++            clear_columnwise_cache(param)
++            cleared += 1
++    return cleared
++
++
+ @torch.no_grad()
+ def offload_megatron_model_to_cpu(models):
+     """
+@@ -547,6 +576,13 @@ def offload_megatron_model_to_cpu(models):
+         cleared = _clear_te_fp8_weight_workspaces(model_chunk)
+         if cleared:
+             logger.debug("Cleared %d TE FP8 weight workspaces on offload", cleared)
++        # FP8 parameters keep a column-wise copy outside the DDP buffer; free it too (probe switch).
++        import os as _os
++
++        if _os.environ.get("VERL_FP8_PARAM_DROP_COLUMNWISE") == "1":
++            cleared = _clear_te_fp8_param_columnwise(model_chunk)
++            if cleared:
++                logger.debug("Dropped the column-wise copy of %d TE FP8 parameters on offload", cleared)
+ 
+     get_torch_device().empty_cache()
+ 
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index 71b64609..e34208f3 100644
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -480,9 +480,11 @@ class MegatronEngine(BaseEngine):
+             )
+         else:
+             allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []
++            fp8_params = self._watch_fp8_param_loads(module)
+             self.bridge.load_hf_weights(
+                 module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
+             )
++            self._finish_fp8_param_loads(fp8_params)
+ 
+         if torch.distributed.get_rank() == 0:
+             print_model_size(module[0])
+@@ -492,6 +494,150 @@ class MegatronEngine(BaseEngine):
+ 
+         return module
+ 
++    def _watch_fp8_param_loads(self, module):
++        """Keep the loaded high-precision weights of FP8 parameters for the optimizer's main params.
++
++        With ``override_transformer_config.fp8_param`` Transformer Engine stores the GEMM weights as FP8 tensors
++        and keeps a CPU copy of each weight's value at construction time, which the distributed optimizer uses to
++        initialize its FP32 main params without the FP8 rounding. The HF weights are loaded after construction, so
++        that copy still holds the random initialization and the first optimizer step would replace the loaded
++        model with it. Record what the bridge copies into each FP8 parameter instead.
++        """
++        watched = []
++        if self.engine_config.forward_only or not self.engine_config.override_transformer_config.get("fp8_param"):
++            return watched
++        if os.environ.get("VERL_FP8_PARAM_KEEP_INIT_MASTERS") == "1":  # probe switch: unpatched behavior
++            return watched
++        from types import MethodType
++
++        from transformer_engine.pytorch.module.base import _attach_high_precision_init_val
++
++        def copy_and_keep(param, source, *args, **kwargs):
++            out = type(param).copy_(param, source, *args, **kwargs)
++            if isinstance(source, torch.Tensor) and tuple(source.shape) == tuple(param.shape):
++                _attach_high_precision_init_val(param, source.detach().to("cpu", copy=True))
++                param._verl_loaded_high_precision = True
++            return out
++
++        for model_chunk in module:
++            for param in model_chunk.parameters():
++                if hasattr(param, "clear_high_precision_init_val"):
++                    param.copy_ = MethodType(copy_and_keep, param)
++                    watched.append(param)
++        return watched
++
++    def _finish_fp8_param_loads(self, watched):
++        stale = 0
++        for param in watched:
++            del param.copy_
++            if not getattr(param, "_verl_loaded_high_precision", False):
++                # Not written through copy_(): start its main param from the FP8 value, not the random init.
++                param.clear_high_precision_init_val()
++                stale += 1
++        if watched:
++            print(
++                f"[fp8_param] rank {torch.distributed.get_rank()}: kept the loaded high-precision value of "
++                f"{len(watched) - stale} FP8 parameters for the optimizer ({stale} fall back to their FP8 value)",
++                flush=True,
++            )
++
++    def _diag_mem(self, tag: str, reset_peak: bool = False):
++        """VERL_DIAG_MEM_DIR=<dir>: append this rank's CUDA allocator numbers to <dir>/rank<r>.log (probe only)."""
++        out_dir = os.environ.get("VERL_DIAG_MEM_DIR")
++        if not out_dir:
++            return
++        import time
++
++        dev = get_torch_device()
++        rank = torch.distributed.get_rank()
++        role = "fwd" if self.engine_config.forward_only else "actor"
++        gib = 2**30
++        line = (
++            f"{time.time():.1f} {role} rank={rank} {tag} alloc_gb={dev.memory_allocated() / gib:.3f} "
++            f"reserved_gb={dev.memory_reserved() / gib:.3f} peak_alloc_gb={dev.max_memory_allocated() / gib:.3f} "
++            f"peak_reserved_gb={dev.max_memory_reserved() / gib:.3f}\n"
++        )
++        with open(os.path.join(out_dir, f"rank{rank}.log"), "a") as f:
++            f.write(line)
++        if tag.startswith("after_to_cpu"):
++            try:
++                self._diag_mem_detail(out_dir, rank, tag)
++            except Exception as exc:  # the probe must never break training
++                with open(os.path.join(out_dir, f"rank{rank}.detail.log"), "a") as f:
++                    f.write(f"probe failed: {exc!r}\n")
++        if reset_peak:
++            dev.reset_peak_memory_stats()
++
++    def _diag_mem_detail(self, out_dir: str, rank: int, tag: str):
++        """What is still on the GPU: per TE quantized-tensor field of the parameters, and per dtype overall."""
++        import gc
++        import json
++        import time
++
++        fields = (
++            "_rowwise_data",
++            "_columnwise_data",
++            "_rowwise_scale_inv",
++            "_columnwise_scale_inv",
++            "_data",
++            "_transpose",
++            "_scale_inv",
++        )
++        seen = set()
++        by_field = {}
++        quantized_params = 0
++        for model_chunk in self.module:
++            for param in model_chunk.parameters():
++                is_quantized = False
++                for field in fields:
++                    inner = getattr(param, field, None)
++                    if not isinstance(inner, torch.Tensor):
++                        continue
++                    is_quantized = True
++                    if not inner.is_cuda:
++                        continue
++                    storage = inner.untyped_storage()
++                    if storage.nbytes() == 0 or storage.data_ptr() in seen:
++                        continue
++                    seen.add(storage.data_ptr())
++                    by_field[field] = by_field.get(field, 0) + storage.nbytes()
++                quantized_params += int(is_quantized)
++
++        param_storages = set(seen)
++        by_dtype = {}
++        largest = []
++        all_seen = set()
++        for obj in gc.get_objects():
++            try:
++                if type(obj) is not torch.Tensor and type(obj) is not torch.nn.Parameter:
++                    continue
++                if not obj.is_cuda:
++                    continue
++                storage = obj.untyped_storage()
++                nbytes = storage.nbytes()
++                if nbytes == 0 or storage.data_ptr() in all_seen:
++                    continue
++                all_seen.add(storage.data_ptr())
++                key = str(obj.dtype).replace("torch.", "")
++                by_dtype[key] = by_dtype.get(key, 0) + nbytes
++                largest.append((nbytes, key, list(obj.shape), storage.data_ptr() in param_storages))
++            except Exception:
++                continue
++        largest.sort(key=lambda item: -item[0])
++        gib = 2**30
++        record = {
++            "t": round(time.time(), 1),
++            "rank": rank,
++            "tag": tag,
++            "quantized_params": quantized_params,
++            "param_field_gib": {k: round(v / gib, 4) for k, v in sorted(by_field.items())},
++            "cuda_storage_gib_by_dtype": {k: round(v / gib, 4) for k, v in sorted(by_dtype.items())},
++            "cuda_storage_gib_total": round(sum(by_dtype.values()) / gib, 4),
++            "largest": [[round(n / gib, 4), d, s, p] for n, d, s, p in largest[:8]],
++        }
++        with open(os.path.join(out_dir, f"rank{rank}.detail.log"), "a") as f:
++            f.write(json.dumps(record) + "\n")
++
+     def _maybe_set_dsv4_hybrid_pipeline_layout(self, provider, provider_overrides) -> None:
+         """Derive the PP layout of a DeepSeek-V4 hybrid model when none is given.
+ 
+@@ -785,15 +931,19 @@ class MegatronEngine(BaseEngine):
+ 
+         assert device in (device_name, "cpu")
+         if device == device_name:
++            self._diag_mem(f"before_to_gpu model={model} optimizer={optimizer} grad={grad}", reset_peak=True)
+             if model:
+                 load_megatron_model_to_gpu(self.module, load_grad=grad)
+             if optimizer and self.optimizer is not None:
+                 load_megatron_optimizer(self.optimizer)
++            self._diag_mem(f"after_to_gpu model={model} optimizer={optimizer} grad={grad}")
+         elif device == "cpu":
++            self._diag_mem(f"before_to_cpu model={model} optimizer={optimizer} grad={grad}")
+             if model:
+                 offload_megatron_model_to_cpu(self.module)
+             if optimizer and self.optimizer is not None:
+                 offload_megatron_optimizer(self.optimizer)
++            self._diag_mem(f"after_to_cpu model={model} optimizer={optimizer} grad={grad}")
+         else:
+             raise ValueError(f"Invalid device type: {device}")
+ 
+@@ -1098,6 +1248,7 @@ class MegatronEngine(BaseEngine):
+             peft_config = build_peft_config_for_vllm(self.model_config.lora)
+         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
+         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
++        self._diag_mem("export_after_load")
+         if adapter_only:
+             per_tensor_param = self.bridge.export_adapter_weights(self.module)
+         else:
